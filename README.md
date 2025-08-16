@@ -7,16 +7,7 @@ An empirical analysis of the German stock market."**
 
 The study investigates whether probabilistic forecasts of electricity prices can improve the prediction of energy stock returns (e.g., E.ON) in Germany.
 
----
 
-## 📂 Project Structure
-- `data/` – raw and processed datasets (not included due to size/availability)
-- `notebooks/` – Jupyter notebooks for preprocessing, modeling, and evaluation
-- `src/` – core Python scripts for forecasting and regression models
-- `results/` – output figures, tables, and evaluation metrics
-- `README.md` – project overview
-
----
 
 ## ⚡ Methodology
 
