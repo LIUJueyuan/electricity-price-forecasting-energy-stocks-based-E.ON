@@ -1,0 +1,272 @@
+df <- read.csv("D:/Personal/study/CS/PythonSeminar/github/Stock/step4/cleantrain.csv")
+
+library(dplyr)
+library(sandwich)
+library(lmtest)
+library(zoo)
+library(sandwich)
+
+run_overlapping_regression <- function(df,
+                                       date_col = "Date",
+                                       price_col = "Price",
+                                       elec_col = "Elec",
+                                       extra_factors = NULL,  # Vector of additional factor column names, e.g., c("Volume_Change", "Volatility")
+                                       horizon_days = 3,
+                                       rolling_window = 28) {
+  # 1. Preprocessing: Calculate daily electricity price growth rate EG_t
+  df <- df %>%
+    arrange(.data[[date_col]]) %>%
+    mutate(
+      EG_t = (.data[[elec_col]] - lag(.data[[elec_col]], 1)) / abs(lag(.data[[elec_col]], 1)),
+      FuturePrice = lead(!!sym(price_col), horizon_days),
+      FutureLogReturn = log(FuturePrice) - log(!!sym(price_col))
+    ) %>%
+    filter(!is.na(EG_t) & !is.na(FutureLogReturn))
+  
+  # 2. Construct the set of regression variables
+  regressors <- c("EG_t", extra_factors)
+  
+  # 3. Prepare storage for rolling window regression results
+  results_list <- list()
+  
+  n <- nrow(df)
+  
+  for (start_idx in 1:(n - rolling_window + 1)) {
+    window_df <- df[start_idx:(start_idx + rolling_window - 1), ]
+    
+    # Build the formula
+    formula_str <- paste("FutureLogReturn ~", paste(regressors, collapse = " + "))
+    model <- lm(as.formula(formula_str), data = window_df)
+    
+    # HAC robust standard errors
+    robust_se <- sqrt(diag(vcovHAC(model)))
+    coefs <- coef(model)
+    t_stats <- coefs / robust_se
+    p_values <- 2 * pt(-abs(t_stats), df = model$df.residual)
+    r_squared <- summary(model)$r.squared
+    adj_r_squared <- summary(model)$adj.r.squared
+    
+    res <- data.frame(
+      Date = window_df[[date_col]][rolling_window],  # Last day of the window
+      Window_Start = window_df[[date_col]][1],
+      Window_End = window_df[[date_col]][rolling_window],
+      Term = names(coefs),
+      Estimate = coefs,
+      Robust_SE = robust_se,
+      t_stat = t_stats,
+      p_value = p_values,
+      R_squared = r_squared,
+      Adj_R_squared = adj_r_squared,
+      row.names = NULL
+    )
+    
+    results_list[[start_idx]] <- res
+  }
+  
+  # Combine all window results
+  results_df <- bind_rows(results_list)
+  return(results_df)
+}
+
+names(df)
+
+# Assume df has columns: Date, Price, Elec, Volume_Change, Volatility
+results <- run_overlapping_regression(
+  df = df,
+  date_col = "Date",
+  price_col = "EON_Close",
+  elec_col = "Elec_Pred_DailyChange",
+  extra_factors = c(
+    "Elec_Pred_DailyChange_Lag3",
+    "EON_LogReturn_Lag1",
+    "EON_LogReturn_Lag2",
+    "EON_LogReturn_Lag3",
+    "EON_DailyVolatility_Lag1",
+    "EON_DailyVolatility_Lag2",
+    "EON_DailyVolatility_Lag3",
+    "EON_Volume_PctChange_Lag1",
+    "EON_TradingValue_EUR_PctChange_Lag1",
+    "EON_Gap_Pct_Lag1",
+    "EON_Gap_Pct_Lag2",
+    "EON_Gap_Pct_Lag3",
+    "DAX_LogReturn_Lag1",
+    "Gas_LogReturn_Lag1",
+    "VDAXNEW_LogReturn_Lag1"),
+  horizon_days = 3,
+  rolling_window = 28
+)
+
+library(dplyr)
+
+factor_summary <- results %>%
+  group_by(Term) %>%
+  summarise(
+    Avg_Estimate = mean(Estimate, na.rm = TRUE),
+    SD_Estimate = sd(Estimate, na.rm = TRUE),
+    Mean_p_value = mean(p_value, na.rm = TRUE),
+    Pct_Significant = mean(p_value < 0.05, na.rm = TRUE),
+    Count = n()
+  ) %>%
+  arrange(desc(Pct_Significant))
+
+print(head(factor_summary, 29))
+
+library(ggplot2)
+library(dplyr)
+
+# First filter the factors you are interested in, e.g., "Elec_Pred_DailyChange_Lag1" and "EON_DailyVolatility_Lag1"
+plot_data1 <- results %>%
+  filter(Term %in% c("Elec_Pred_DailyChange_Lag1", "EON_DailyVolatility_Lag1")) %>%
+  mutate(Significant = p_value < 0.05)
+
+ggplot(plot_data1, aes(x = Date, y = Estimate, color = Term)) +
+  geom_line(linewidth = 1) +
+  geom_point(aes(shape = Significant), size = 2, alpha = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  scale_shape_manual(values = c(16, 17), labels = c("Not Significant", "Significant")) +
+  labs(
+    title = "Trend of Key Factor Coefficients in Rolling Windows",
+    y = "Regression Coefficient Estimate",
+    shape = "Significance (p < 0.05)",
+    color = "Factor"
+  ) +
+  theme_minimal()
+
+ggplot(results, aes(x = Date, y = Estimate, color = Term, group = Term)) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray70") +
+  facet_wrap(~ Term, scales = "free_y") +
+  labs(title = "Trend of Coefficients for Different Factors in Rolling Windows", y = "Coefficient", x = "Date") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+ggplot(results, aes(x = Date, y = p_value, color = Term, group = Term)) +
+  geom_line() +
+  geom_hline(yintercept = 0.05, linetype = "dashed", color = "red") +
+  facet_wrap(~ Term, scales = "free_y") +
+  labs(title = "Trend of Factor p-values in Rolling Windows", y = "p-value", x = "Date") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+# The following tests which rolling window size is more appropriate
+library(dplyr)
+library(broom)  # For tidying regression results
+
+run_rolling_regression <- function(data, window_size, date_col = "Date", target_col = "Target_EON_LogReturn", pred_col = "Elec_Pred_DailyChange_Lag1") {
+  data <- data %>% arrange(!!sym(date_col))
+  
+  n <- nrow(data)
+  results_list <- list()
+  
+  for (start_idx in 1:(n - window_size + 1)) {
+    window_data <- data[start_idx:(start_idx + window_size - 1), ]
+    
+    model <- lm(as.formula(paste(target_col, "~", pred_col)), data = window_data)
+    tidy_res <- broom::tidy(model)
+    
+    coef_pred <- tidy_res %>% filter(term == pred_col)
+    coef_intercept <- tidy_res %>% filter(term == "(Intercept)")
+    
+    results_list[[start_idx]] <- data.frame(
+      Date = window_data[[date_col]][window_size],  # Date of the last day of the window
+      WindowSize = window_size,
+      Estimate = coef_pred$estimate,
+      StdError = coef_pred$std.error,
+      t_value = coef_pred$statistic,
+      p_value = coef_pred$p.value,
+      Intercept = coef_intercept$estimate
+    )
+  }
+  
+  do.call(rbind, results_list)
+}
+
+results_50 <- run_rolling_regression(df, 50)
+results_75 <- run_rolling_regression(df, 75)
+results_100 <- run_rolling_regression(df, 100)
+
+all_results <- bind_rows(results_50, results_75, results_100)
+
+plot_data <- all_results %>%
+  mutate(Date = as.Date(Date)) %>%
+  arrange(Date)
+
+library(ggplot2)
+
+ggplot(plot_data, aes(x = Date, y = Estimate, color = factor(WindowSize), group = factor(WindowSize))) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray") +
+  labs(title = "Trend of Coefficients for Different Rolling Window Sizes", y = "Estimate", color = "Window Size") +
+  theme_minimal()
+
+ggplot(plot_data, aes(x = Date, y = p_value, color = factor(WindowSize), group = factor(WindowSize))) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 0.05, linetype = "dashed", color = "gray") +
+  labs(title = "Trend of p-values for Different Rolling Window Sizes", y = "p-value", color = "Window Size") +
+  theme_minimal()
+
+library(dplyr)
+
+summary_stats <- plot_data %>%
+  group_by(WindowSize) %>%
+  summarise(
+    coef_mean = mean(Estimate, na.rm = TRUE),
+    coef_sd = sd(Estimate, na.rm = TRUE),
+    pval_signif_pct = mean(p_value < 0.05, na.rm = TRUE)
+  ) %>%
+  arrange(desc(pval_signif_pct))
+
+print(summary_stats)
+
+# The above tests which rolling window size is more appropriate
+
+# 1. Load the test set
+df_test <- read.csv("D:/Personal/study/CS/PythonSeminar/github/Stock/step4/cleantest.csv")
+
+# 2. Prepare test set data (same preprocessing as training set)
+df_test <- df_test %>%
+  arrange(Date) %>%
+  mutate(
+    EG_t = (Elec_Pred_DailyChange - lag(Elec_Pred_DailyChange)) / abs(lag(Elec_Pred_DailyChange)),
+    FuturePrice = lead(EON_Close, 3),
+    FutureLogReturn = log(FuturePrice) - log(EON_Close)
+  ) %>%
+  filter(!is.na(EG_t) & !is.na(FutureLogReturn))
+
+# 3. Get coefficients from the last window of the training set rolling regression results (assuming stored in results)
+last_window_coefs <- results %>%
+  filter(Window_End == max(Window_End)) %>%
+  select(Term, Estimate) %>%
+  tidyr::spread(key = Term, value = Estimate)
+
+# 4. Construct prediction function
+predict_future_logreturn <- function(row, coefs) {
+  # Linear regression prediction: β0 + β1 * EG_t + β2 * extra_factors + ...
+  # Note that "(Intercept)" in Term is the intercept
+  pred <- coefs[["(Intercept)"]]
+  
+  for (term in names(coefs)) {
+    if (term == "(Intercept)") next
+    if (term %in% names(row)) {
+      pred <- pred + coefs[[term]] * row[[term]]
+    }
+  }
+  return(pred)
+}
+
+# 5. Make predictions row by row for the test set
+library(purrr)
+
+df_test$Predicted_FutureLogReturn <- pmap_dbl(df_test, ~ predict_future_logreturn(list(...), last_window_coefs))
+
+# 6. Calculate errors and metrics
+df_test <- df_test %>%
+  mutate(Residual = FutureLogReturn - Predicted_FutureLogReturn)
+
+mse_test <- mean(df_test$Residual^2, na.rm = TRUE)
+mae_test <- mean(abs(df_test$Residual), na.rm = TRUE)
+r2_test <- cor(df_test$FutureLogReturn, df_test$Predicted_FutureLogReturn, use = "complete.obs")^2
+
+cat(sprintf("Test set Mean Squared Error (MSE): %.6f\n", mse_test))
+cat(sprintf("Test set Mean Absolute Error (MAE): %.6f\n", mae_test))
+cat(sprintf("Test set Coefficient of Determination (R²): %.4f\n", r2_test))
